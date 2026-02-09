@@ -198,7 +198,7 @@ class LeafFlowAutoCheckin:
             user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         )
         page = context.new_page()
-        page.set_default_timeout(10000)  # 10秒超时
+        page.set_default_timeout(30000)  # 30秒超时
         
         try:
             self.logger.info(f"\n{'='*60}")
