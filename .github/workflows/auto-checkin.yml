@@ -63,13 +63,13 @@ jobs:
     - name: 等待间隔
       run: sleep 10
     
-    - name: 运行 LeafFlow 签到  
-      env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      run: |
-        python leaflow_playwright.py
-      continue-on-error: true
+#    - name: 运行 LeafFlow 签到  
+#      env:
+#        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+#        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+#      run: |
+#        python leaflow_playwright.py
+#      continue-on-error: true
     
     - name: 发送总结通知
       if: always()  # 无论成功失败都执行
