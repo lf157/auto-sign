@@ -9,7 +9,10 @@ import requests
 import os
 from datetime import datetime
 
+
 class TelegramNotifier:
+    MAX_MESSAGE_LENGTH = 4096
+
     def __init__(self, bot_token=None, chat_id=None):
         """
         初始化 Telegram 通知器
@@ -25,6 +28,53 @@ class TelegramNotifier:
     def is_configured(self):
         """检查是否配置了 Telegram"""
         return bool(self.bot_token and self.chat_id)
+
+    def _split_message(self, message, max_length=None):
+        """将超长消息按 Telegram 限制拆分为多个片段"""
+        max_length = max_length or self.MAX_MESSAGE_LENGTH
+
+        if len(message) <= max_length:
+            return [message]
+
+        chunks = []
+        current_chunk = ""
+
+        for line in message.splitlines(keepends=True):
+            if len(line) > max_length:
+                if current_chunk:
+                    chunks.append(current_chunk)
+                    current_chunk = ""
+
+                remaining = line
+                while len(remaining) > max_length:
+                    split_at = remaining.rfind("\n", 0, max_length)
+                    if split_at <= 0:
+                        split_at = remaining.rfind(" ", 0, max_length)
+                    if split_at <= 0:
+                        split_at = max_length
+
+                    chunk = remaining[:split_at]
+                    if chunk:
+                        chunks.append(chunk)
+
+                    remaining = remaining[split_at:]
+                    remaining = remaining.lstrip("\n")
+
+                if remaining:
+                    current_chunk = remaining
+                continue
+
+            if len(current_chunk) + len(line) > max_length:
+                if current_chunk:
+                    chunks.append(current_chunk)
+                current_chunk = line
+            else:
+                current_chunk += line
+
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        return chunks or [message]
     
     def send_message(self, message, parse_mode='HTML'):
         """
@@ -43,20 +93,29 @@ class TelegramNotifier:
         
         try:
             url = f"{self.base_url}/sendMessage"
-            data = {
-                'chat_id': self.chat_id,
-                'text': message,
-                'parse_mode': parse_mode
-            }
-            
-            response = requests.post(url, json=data, timeout=10)
-            
-            if response.status_code == 200:
-                print("✅ Telegram 通知发送成功")
-                return True
+            message_chunks = self._split_message(message)
+
+            for index, chunk in enumerate(message_chunks, 1):
+                data = {
+                    'chat_id': self.chat_id,
+                    'text': chunk,
+                    'parse_mode': parse_mode
+                }
+
+                response = requests.post(url, json=data, timeout=10)
+
+                if response.status_code != 200:
+                    if len(message_chunks) > 1:
+                        print(f"❌ Telegram 分片通知失败 ({index}/{len(message_chunks)}): {response.text}")
+                    else:
+                        print(f"❌ Telegram 通知失败: {response.text}")
+                    return False
+
+            if len(message_chunks) > 1:
+                print(f"✅ Telegram 通知发送成功（共 {len(message_chunks)} 条）")
             else:
-                print(f"❌ Telegram 通知失败: {response.text}")
-                return False
+                print("✅ Telegram 通知发送成功")
+            return True
                 
         except Exception as e:
             print(f"❌ 发送 Telegram 通知时出错: {e}")
