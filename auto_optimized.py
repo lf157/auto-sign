@@ -1,6 +1,7 @@
 import time
 import random
 import os
+import html
 from playwright.sync_api import sync_playwright
 
 def load_accounts(filename='anyrouter-accounts.txt'):
@@ -252,11 +253,57 @@ def get_balance_info(page):
         print(f"[*] 获取余额信息时出错: {e}")
         return None
 
+def _extract_page_diagnostics(page, login_api_info=None):
+    """提取当前页面诊断信息（不包含任何密码或敏感凭证）"""
+    parts = []
+    try:
+        title = page.title()
+        if title:
+            parts.append(f"title={title}")
+    except Exception:
+        pass
+
+    if login_api_info:
+        status = login_api_info.get('status')
+        msg = login_api_info.get('message')
+        api_desc = f"login_api={status}"
+        if msg:
+            api_desc += f"({msg})"
+        parts.append(api_desc)
+
+    try:
+        alert_texts = page.evaluate("""() => {
+            const selectors = [
+                '[role="alert"]',
+                '.semi-toast-content-text',
+                '.semi-toast-content',
+                '.semi-notification-notice-content',
+                '.semi-banner-content'
+            ];
+            const found = [];
+            for (const sel of selectors) {
+                for (const el of document.querySelectorAll(sel)) {
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (txt && !found.includes(txt)) {
+                        found.push(txt.slice(0, 120));
+                    }
+                }
+            }
+            return found.slice(0, 3);
+        }""")
+        if alert_texts:
+            parts.append("toast=" + " / ".join(alert_texts))
+    except Exception:
+        pass
+
+    return "; ".join(parts)
+
 def optimized_login_and_sign(account):
     """优化版浏览器自动登录和签到"""
     print(f"[*] 正在处理账号: {account['username']}")
     
     balance_info = None  # 存储余额信息
+    login_api_info = {}  # 记录登录接口状态与返回消息（仅用于诊断）
     
     try:
         with sync_playwright() as p:
@@ -279,6 +326,24 @@ def optimized_login_and_sign(account):
             # 创建页面并设置更快的超时
             page = browser.new_page()
             page.set_default_timeout(10000)  # 10秒超时
+
+            def _on_response(response):
+                try:
+                    if '/api/user/login' in response.url:
+                        info = {'status': response.status, 'success': None, 'message': ''}
+                        try:
+                            data = response.json()
+                            if isinstance(data, dict):
+                                info['success'] = data.get('success')
+                                info['message'] = str(data.get('message') or '').strip()[:150]
+                        except Exception:
+                            pass
+                        login_api_info.clear()
+                        login_api_info.update(info)
+                except Exception:
+                    pass
+
+            page.on('response', _on_response)
             
             # 设置更真实的用户代理
             page.set_extra_http_headers({
@@ -305,10 +370,10 @@ def optimized_login_and_sign(account):
                     print(f"[*] 关闭了弹窗")
                     time.sleep(0.5)
 
-                # 方法3: 使用 JavaScript 强制移除所有弹窗
+                # 方法3: 使用 JavaScript 强制移除模态弹窗（保留 toast 提示容器）
                 page.evaluate("""() => {
-                    const portals = document.querySelectorAll('.semi-portal, .semi-modal, .semi-dialog');
-                    portals.forEach(el => el.remove());
+                    const modals = document.querySelectorAll('.semi-modal-mask, .semi-modal-wrap, .semi-modal, .semi-dialog');
+                    modals.forEach(el => el.remove());
                 }""")
             except:
                 pass
@@ -336,12 +401,12 @@ def optimized_login_and_sign(account):
 
             print(f"[*] 提交登录...")
 
-            # 登录前再次确保没有弹窗遮挡
+            # 登录前再次确保没有模态弹窗遮挡（不移除 toast 容器）
             try:
                 page.keyboard.press('Escape')
                 page.evaluate("""() => {
-                    const portals = document.querySelectorAll('.semi-portal, .semi-modal');
-                    portals.forEach(el => el.remove());
+                    const modals = document.querySelectorAll('.semi-modal-mask, .semi-modal-wrap, .semi-modal');
+                    modals.forEach(el => el.remove());
                 }""")
             except:
                 pass
@@ -362,12 +427,12 @@ def optimized_login_and_sign(account):
                     page.wait_for_selector('text=登录成功', timeout=3000)
                     print(f"[+] 账号 {account['username']} 登录成功！")
                 except:
-                    # 方法3: 检查是否有错误信息
-                    if page.locator('text=密码错误, text=账号不存在, text=验证失败').first.is_visible(timeout=1000):
-                        print(f"[!] 账号 {account['username']} 登录失败 - 账号或密码错误")
-                        return False
-                    else:
-                        print(f"[+] 账号 {account['username']} 可能登录成功（未检测到错误）")
+                    # 方法3: 检查登录接口或页面错误提示
+                    if login_api_info.get('success') is False:
+                        diag = _extract_page_diagnostics(page, login_api_info)
+                        print(f"[!] 账号 {account['username']} 登录失败: {diag}")
+                        browser.close()
+                        return {'success': False, 'balance_info': None, 'error': diag or '登录接口返回失败'}
             
             # 额外等待，确保页面完全加载
             time.sleep(2)
@@ -415,22 +480,36 @@ def optimized_login_and_sign(account):
                         
                 except Exception as e:
                     print(f"[*] 签到检测过程中出现异常: {e}")
-                
+
+                browser.close()
+                print(f"[✓] 账号 {account['username']} 处理完成")
+                return {'success': True, 'balance_info': balance_info, 'error': ''}
             else:
-                print(f"[!] 未能确认登录状态，当前URL: {current_url}")
-            
-            browser.close()
-            print(f"[✓] 账号 {account['username']} 处理完成")
-            return {'success': True, 'balance_info': balance_info}
+                diag = _extract_page_diagnostics(page, login_api_info)
+                error_msg = f"未能确认登录状态 (URL: {current_url})" + (f" | {diag}" if diag else "")
+                print(f"[!] {error_msg}")
+                browser.close()
+                return {'success': False, 'balance_info': None, 'error': error_msg}
             
     except Exception as e:
-        print(f"[!] 账号 {account['username']} 处理失败: {e}")
+        diag = ''
+        try:
+            if 'page' in locals():
+                diag = _extract_page_diagnostics(page, login_api_info)
+                cur_url = page.url
+                if cur_url:
+                    diag = f"URL={cur_url}" + (f"; {diag}" if diag else "")
+        except Exception:
+            pass
+        err_short = str(e).splitlines()[0]
+        full_err = f"{err_short} | {diag}" if diag else err_short
+        print(f"[!] 账号 {account['username']} 处理失败: {full_err}")
         try:
             if 'browser' in locals():
                 browser.close()
         except:
             pass
-        return {'success': False, 'balance_info': None}
+        return {'success': False, 'balance_info': None, 'error': full_err}
 
 def main(send_notification=True):
     """主程序
@@ -458,12 +537,14 @@ def main(send_notification=True):
         # 处理新的返回格式
         success = result['success'] if isinstance(result, dict) else result
         balance_info = result.get('balance_info') if isinstance(result, dict) else None
+        error_msg = result.get('error', '') if isinstance(result, dict) else ''
         
         account_result = {
             'username': account['username'],
             'success': success,
             'duration': account_end_time - account_start_time,
-            'balance_info': balance_info
+            'balance_info': balance_info,
+            'error': error_msg
         }
         account_results.append(account_result)
         
@@ -506,7 +587,10 @@ def main(send_notification=True):
             # 只显示基本信息
             print(f"📧 {username_short:20} | {status} | {duration}")
             if not result['success']:
-                print(f"   ❌ 无法获取余额信息")
+                if result.get('error'):
+                    print(f"   ❌ 失败原因: {result['error']}")
+                else:
+                    print(f"   ❌ 无法获取余额信息")
     
     print("=" * 70)
     
@@ -519,12 +603,13 @@ def main(send_notification=True):
                 # 准备通知数据
                 notification_results = []
                 for result in account_results:
+                    err_text = result.get('error', '')
                     notification_results.append({
                         'account': result['username'],
                         'success': result['success'],
                         'status': '登录成功' if result['success'] else '登录失败',
                         'balance_info': result.get('balance_info', ''),
-                        'message': ''
+                        'message': html.escape(err_text[:160]) if err_text else ''
                     })
                 notifier.send_anyrouter_result(notification_results)
         except Exception as e:
