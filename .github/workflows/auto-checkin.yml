@@ -39,9 +39,11 @@ jobs:
     - name: 安装依赖
       run: |
         pip install --upgrade pip
-        pip install playwright requests
-        playwright install chromium
-        playwright install-deps chromium
+        # AnyRouter 签到已改为纯 HTTP 调用，不再需要 playwright/Chromium。
+        # 若启用 LeafFlow 步骤，请取消下面两行的注释。
+        pip install requests
+        # pip install playwright
+        # playwright install chromium && playwright install-deps chromium
     
     - name: 解密账号文件
       env:

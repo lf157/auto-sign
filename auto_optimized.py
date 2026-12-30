@@ -1,621 +1,327 @@
-import time
-import random
-import os
-import html
-from playwright.sync_api import sync_playwright
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AnyRouter 自动签到（纯 API 版）
 
-def load_accounts(filename='anyrouter-accounts.txt'):
-    """从文件加载账号列表"""
+适配 2026-12 之后的 anyrouter.top：
+  1. 全站挂在阿里云 ESA 后面，未通过 `acw_sc__v2` 挑战的请求会被返回一段混淆 JS，
+     而不是 JSON。这里直接在 Python 里算出这个 cookie，无需浏览器。
+  2. 登录接口返回 JWT：POST /api/user/login -> {data: {access_token, user}}
+     之后所有请求用 `Authorization: Bearer <token>`，不再依赖会话 cookie。
+  3. 签到接口：GET /api/user/checkin 查状态，POST /api/user/checkin 执行签到。
+
+用法:
+    python auto_optimized.py            # 读取 anyrouter-accounts.txt 并签到
+    python auto_optimized.py --dry-run  # 只查询状态，不真正签到
+"""
+
+import html
+import os
+import random
+import re
+import sys
+import time
+from datetime import datetime
+
+import requests
+
+BASE_URL = os.environ.get('ANYROUTER_BASE_URL', 'https://anyrouter.top').rstrip('/')
+ACCOUNTS_FILE = os.environ.get('ANYROUTER_ACCOUNTS_FILE', 'anyrouter-accounts.txt')
+TIMEOUT = int(os.environ.get('ANYROUTER_TIMEOUT', '30'))
+DEFAULT_QUOTA_PER_UNIT = 500000
+
+USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+)
+
+# ---------------------------------------------------------------- WAF 挑战 --
+
+# acw_sc__v2 的字符置换表和异或掩码，取自站点下发的挑战脚本
+_ACW_POS = [
+    0x0f, 0x23, 0x1d, 0x18, 0x21, 0x10, 0x01, 0x26, 0x0a, 0x09,
+    0x13, 0x1f, 0x28, 0x1b, 0x16, 0x17, 0x19, 0x0d, 0x06, 0x0b,
+    0x27, 0x12, 0x14, 0x08, 0x0e, 0x15, 0x20, 0x1a, 0x02, 0x1e,
+    0x07, 0x04, 0x11, 0x05, 0x03, 0x1c, 0x22, 0x25, 0x0c, 0x24,
+]
+_ACW_MASK = '3000176000856006061501533003690027800375'
+_ARG1_RE = re.compile(r"arg1\s*=\s*'([0-9A-Fa-f]+)'")
+
+
+def acw_sc_v2(arg1):
+    """按站点挑战脚本的算法算出 acw_sc__v2 cookie 值"""
+    permuted = ''.join(arg1[i - 1] for i in _ACW_POS if i <= len(arg1))
+    out = []
+    for i in range(0, min(len(permuted), len(_ACW_MASK)), 2):
+        out.append('%02x' % (int(permuted[i:i + 2], 16) ^ int(_ACW_MASK[i:i + 2], 16)))
+    return ''.join(out)
+
+
+def extract_arg1(text):
+    m = _ARG1_RE.search(text or '')
+    return m.group(1) if m else None
+
+
+# ------------------------------------------------------------------ 客户端 --
+
+class AnyRouterError(Exception):
+    pass
+
+
+class AnyRouterClient:
+    def __init__(self, base_url=BASE_URL):
+        self.base_url = base_url.rstrip('/')
+        self.session = requests.Session()
+        self.session.headers.update({
+            'User-Agent': USER_AGENT,
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
+        })
+        self.token = None
+        self.user = None
+        self.quota_per_unit = DEFAULT_QUOTA_PER_UNIT
+
+    # -- 底层请求 ---------------------------------------------------------
+
+    def _http(self, method, path, **kwargs):
+        url = self.base_url + path
+        kwargs.setdefault('timeout', TIMEOUT)
+        kwargs.setdefault('allow_redirects', True)
+        if self.token:
+            self.session.headers['Authorization'] = 'Bearer ' + self.token
+        return self.session.request(method, url, **kwargs)
+
+    def request(self, method, path, **kwargs):
+        """发请求；遇到 WAF 挑战页就先解掉再重试"""
+        for attempt in range(4):
+            resp = self._http(method, path, **kwargs)
+            arg1 = extract_arg1(resp.text)
+            if arg1 is None:
+                return resp
+            cookie = acw_sc_v2(arg1)
+            self.session.cookies.set('acw_sc__v2', cookie, domain=self._cookie_domain())
+            print('    [waf] 已通过 JS 挑战 (第 %d 次)' % (attempt + 1))
+        return resp
+
+    def _cookie_domain(self):
+        host = self.base_url.split('://', 1)[-1].split('/')[0]
+        return host
+
+    def api(self, method, path, **kwargs):
+        """调用 API 并返回 (data, message)；非 2xx 或 success=false 抛错"""
+        resp = self.request(method, path, **kwargs)
+        try:
+            payload = resp.json()
+        except ValueError:
+            snippet = (resp.text or '')[:160].replace('\n', ' ')
+            raise AnyRouterError('接口返回非 JSON (HTTP %s): %s' % (resp.status_code, snippet))
+
+        if resp.status_code >= 400 or payload.get('success') is False:
+            msg = payload.get('message') or payload.get('error') or ('HTTP %s' % resp.status_code)
+            raise AnyRouterError(str(msg))
+        return payload.get('data'), payload.get('message') or ''
+
+    # -- 业务接口 ---------------------------------------------------------
+
+    def load_status(self):
+        data, _ = self.api('GET', '/api/status')
+        self.quota_per_unit = data.get('quota_per_unit') or DEFAULT_QUOTA_PER_UNIT
+        return data
+
+    def login(self, username, password):
+        data, _ = self.api('POST', '/api/user/login',
+                           json={'username': username, 'password': password})
+        self.token = data.get('access_token') or data.get('token')
+        self.user = data.get('user') or {}
+        if not self.token:
+            raise AnyRouterError('登录响应里没有 access_token')
+        self.session.headers['Authorization'] = 'Bearer ' + self.token
+        return self.user
+
+    def get_self(self):
+        data, _ = self.api('GET', '/api/user/self')
+        return data or {}
+
+    def checkin_status(self):
+        data, _ = self.api('GET', '/api/user/checkin')
+        return data or {}
+
+    def do_checkin(self):
+        data, message = self.api('POST', '/api/user/checkin')
+        return data or {}, message
+
+    # -- 金额换算 ---------------------------------------------------------
+
+    def to_usd(self, quota):
+        try:
+            return float(quota) / float(self.quota_per_unit or DEFAULT_QUOTA_PER_UNIT)
+        except (TypeError, ValueError, ZeroDivisionError):
+            return 0.0
+
+
+# ------------------------------------------------------------------- 账号 --
+
+def load_accounts(filename=ACCOUNTS_FILE):
+    """从文件加载账号列表，每行 `用户名,密码`，# 开头为注释"""
     accounts = []
     if not os.path.exists(filename):
-        print(f"错误: 账号文件 {filename} 不存在！")
+        print('错误: 账号文件 %s 不存在！' % filename)
         return accounts
 
-    try:
-        with open(filename, 'r', encoding='utf-8') as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                # 跳过空行和注释行
-                if not line or line.startswith('#'):
-                    continue
+    with open(filename, 'r', encoding='utf-8-sig') as f:
+        for line_num, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if ',' not in line:
+                print('警告: 第 %d 行缺少逗号分隔符，已跳过' % line_num)
+                continue
+            username, password = (part.strip() for part in line.split(',', 1))
+            if not username or not password:
+                print('警告: 第 %d 行格式不正确，已跳过' % line_num)
+                continue
+            accounts.append({'username': username, 'password': password})
 
-                # 解析账号密码
-                if ',' in line:
-                    parts = line.split(',', 1)
-                    if len(parts) == 2:
-                        username, password = parts[0].strip(), parts[1].strip()
-                        if username and password:
-                            accounts.append({'username': username, 'password': password})
-                        else:
-                            print(f"警告: 第 {line_num} 行格式不正确，已跳过")
-                    else:
-                        print(f"警告: 第 {line_num} 行格式不正确，已跳过")
-                else:
-                    print(f"警告: 第 {line_num} 行缺少逗号分隔符，已跳过")
+    print('成功加载 %d 个账号' % len(accounts))
+    return accounts
 
-        print(f"成功加载 {len(accounts)} 个账号")
-        return accounts
 
-    except Exception as e:
-        print(f"读取账号文件失败: {e}")
-        return accounts
+# ------------------------------------------------------------------ 单账号 --
 
-# 从文件加载账号列表
-accounts = load_accounts('anyrouter-accounts.txt')
-
-login_url = 'https://anyrouter.top/login'
-
-def get_balance_info(page):
-    """获取账户余额信息 - 基于实际页面结构优化"""
-    try:
-        balance_info = {}
-        
-
-        # 方法0: 直接调用 /api/user/self API 获取余额（新增 - 最可靠）
-        try:
-            print(f"[*] 方法0: 通过 API 调用获取余额...")
-
-            # 先从 localStorage 获取 user_id（API 需要 new-api-user header）
-            user_id = page.evaluate("""() => {
-                try {
-                    const user = JSON.parse(localStorage.getItem('user') || '{}');
-                    return user.id || null;
-                } catch(e) {
-                    return null;
-                }
-            }""")
-
-            if not user_id:
-                print(f"[!] 方法0失败: 无法从 localStorage 获取 user_id")
-            else:
-                # 使用 fetch 调用 API（带上必需的 header）
-                api_response = page.evaluate("""
-                    async (userId) => {
-                        try {
-                            const response = await fetch('/api/user/self', {
-                                method: 'GET',
-                                headers: {
-                                    'Accept': 'application/json',
-                                    'new-api-user': userId.toString()
-                                }
-                            });
-                            const data = await response.json();
-                            return data;
-                        } catch(e) {
-                            return null;
-                        }
-                    }
-                """, user_id)
-
-                if api_response and api_response.get("success") and api_response.get("data"):
-                    user_data = api_response["data"]
-
-                    # quota 就是当前余额，used_quota 是历史消耗
-                    remaining = user_data["quota"] / 500000
-                    used_quota = user_data["used_quota"] / 500000
-
-                    balance_info["api_remaining"] = f"${remaining:.2f}"
-                    balance_info["api_used"] = f"${used_quota:.2f}"
-                    balance_info["api_requests"] = str(user_data["request_count"])
-                    balance_info["username"] = user_data.get("display_name") or user_data.get("username", "")
-
-                    print(f"[+] 方法0成功: 余额=${remaining:.2f}, 已用=${used_quota:.2f}, 请求={user_data['request_count']}")
-                else:
-                    print(f"[!] 方法0失败: API返回无效数据")
-
-        except Exception as e:
-            print(f"[!] 方法0异常: {e}")
-
-        # 方法1: 直接通过文本内容和上下文获取余额信息
-        try:
-            # 获取所有包含美元符号的元素
-            balance_data = page.evaluate('''
-                () => {
-                    const result = {};
-                    
-                    // 查找所有包含美元符号的元素
-                    const dollarElements = Array.from(document.querySelectorAll('*')).filter(el => 
-                        el.textContent && 
-                        el.textContent.match(/\\$[0-9,]+\\.?[0-9]*/) && 
-                        el.children.length === 0  // 只要叶子节点
-                    );
-                    
-                    dollarElements.forEach(el => {
-                        const text = el.textContent.trim();
-                        const parent = el.parentElement;
-                        const grandParent = parent ? parent.parentElement : null;
-                        
-                        // 构建上下文
-                        let context = '';
-                        if (parent) context += parent.textContent;
-                        if (grandParent) context += ' | ' + grandParent.textContent;
-                        
-                        // 根据上下文分类
-                        if (context.includes('当前余额')) {
-                            result.currentBalance = text;
-                        } else if (context.includes('历史消耗')) {
-                            result.historicalUsage = text;
-                        } else if (context.includes('统计额度')) {
-                            result.statisticsQuota = text;
-                        }
-                    });
-                    
-                    // 查找请求次数等数字信息
-                    const numberElements = Array.from(document.querySelectorAll('*')).filter(el => 
-                        el.textContent && 
-                        el.textContent.match(/^"?[0-9,]+"?$/) && 
-                        el.children.length === 0
-                    );
-                    
-                    numberElements.forEach(el => {
-                        const text = el.textContent.trim().replace(/"/g, '');
-                        const parent = el.parentElement;
-                        const grandParent = parent ? parent.parentElement : null;
-                        
-                        let context = '';
-                        if (parent) context += parent.textContent;
-                        if (grandParent) context += ' | ' + grandParent.textContent;
-                        
-                        if (context.includes('请求次数')) {
-                            result.requestCount = text;
-                        } else if (context.includes('统计次数')) {
-                            result.statisticsCount = text;
-                        } else if (context.includes('统计Tokens')) {
-                            result.statisticsTokens = text;
-                        }
-                    });
-                    
-                    return result;
-                }
-            ''')
-            
-            if balance_data:
-                balance_info.update(balance_data)
-                
-        except Exception as e:
-            print(f"[*] 方法1获取余额失败: {e}")
-        
-        # 方法2: 通过localStorage获取用户数据
-        try:
-            user_data = page.evaluate('''
-                () => {
-                    try {
-                        const userStr = localStorage.getItem('user');
-                        if (userStr) {
-                            const user = JSON.parse(userStr);
-                            return {
-                                quota: user.quota || 0,
-                                used_quota: user.used_quota || 0,
-                                request_count: user.request_count || 0,
-                                username: user.username || '',
-                                display_name: user.display_name || ''
-                            };
-                        }
-                    } catch(e) {
-                        console.log('localStorage解析失败:', e);
-                    }
-                    return null;
-                }
-            ''')
-            
-            if user_data:
-                # 计算剩余额度 (根据网站的计费规则)
-                total_quota = user_data.get('quota', 0) / 500000  # 500000 units = $1
-                used_quota = user_data.get('used_quota', 0) / 500000
-                remaining = total_quota - used_quota
-                
-                balance_info['localStorage_remaining'] = f"${remaining:.2f}"
-                balance_info['localStorage_total'] = f"${total_quota:.2f}"
-                balance_info['localStorage_used'] = f"${used_quota:.2f}"
-                balance_info['localStorage_requests'] = str(user_data.get('request_count', 0))
-                balance_info['username'] = user_data.get('display_name') or user_data.get('username', '')
-                
-        except Exception as e:
-            print(f"[*] 方法2获取用户数据失败: {e}")
-        
-        # 格式化输出
-        if balance_info:
-            result_parts = []
-            
-            # 优先显示API方法获取的余额信息
-            if 'api_remaining' in balance_info:
-                result_parts.append(f"💰 当前余额: {balance_info['api_remaining']}")
-            elif 'currentBalance' in balance_info:
-                result_parts.append(f"💰 当前余额: {balance_info['currentBalance']}")
-            elif 'localStorage_remaining' in balance_info:
-                result_parts.append(f"💰 剩余额度: {balance_info['localStorage_remaining']}")
-                
-            if 'api_used' in balance_info:
-                result_parts.append(f"📊 历史消耗: {balance_info['api_used']}")
-            elif 'historicalUsage' in balance_info:
-                result_parts.append(f"📊 历史消耗: {balance_info['historicalUsage']}")
-            elif 'localStorage_used' in balance_info:
-                result_parts.append(f"📊 已用额度: {balance_info['localStorage_used']}")
-                
-            if 'api_requests' in balance_info:
-                result_parts.append(f"🔢 请求次数: {balance_info['api_requests']}")
-            elif 'requestCount' in balance_info:
-                result_parts.append(f"🔢 请求次数: {balance_info['requestCount']}")
-            elif 'localStorage_requests' in balance_info:
-                result_parts.append(f"🔢 请求次数: {balance_info['localStorage_requests']}")
-                
-            if 'statisticsQuota' in balance_info and balance_info['statisticsQuota'] != '$0.00':
-                result_parts.append(f"📈 统计额度: {balance_info['statisticsQuota']}")
-                
-            if 'username' in balance_info:
-                result_parts.append(f"👤 用户: {balance_info['username']}")
-            
-            return " | ".join(result_parts) if result_parts else None
-        
-        return None
-        
-    except Exception as e:
-        print(f"[*] 获取余额信息时出错: {e}")
-        return None
-
-def _extract_page_diagnostics(page, login_api_info=None):
-    """提取当前页面诊断信息（不包含任何密码或敏感凭证）"""
-    parts = []
-    try:
-        title = page.title()
-        if title:
-            parts.append(f"title={title}")
-    except Exception:
-        pass
-
-    if login_api_info:
-        status = login_api_info.get('status')
-        msg = login_api_info.get('message')
-        api_desc = f"login_api={status}"
-        if msg:
-            api_desc += f"({msg})"
-        parts.append(api_desc)
+def run_account(account, dry_run=False):
+    username = account['username']
+    print('[*] 正在处理账号: %s' % username)
+    client = AnyRouterClient()
 
     try:
-        alert_texts = page.evaluate("""() => {
-            const selectors = [
-                '[role="alert"]',
-                '.semi-toast-content-text',
-                '.semi-toast-content',
-                '.semi-notification-notice-content',
-                '.semi-banner-content'
-            ];
-            const found = [];
-            for (const sel of selectors) {
-                for (const el of document.querySelectorAll(sel)) {
-                    const txt = (el.innerText || el.textContent || '').trim();
-                    if (txt && !found.includes(txt)) {
-                        found.push(txt.slice(0, 120));
-                    }
-                }
-            }
-            return found.slice(0, 3);
-        }""")
-        if alert_texts:
-            parts.append("toast=" + " / ".join(alert_texts))
-    except Exception:
-        pass
+        client.load_status()
+        user = client.login(username, password=account['password'])
+        print('    [+] 登录成功: %s (id=%s)' % (user.get('display_name') or user.get('username') or '-',
+                                                user.get('id', '-')))
 
-    return "; ".join(parts)
+        status = client.checkin_status()
+        if not status.get('enabled'):
+            return {'success': False, 'message': '站点未开启签到', 'balance_info': None}
 
-def optimized_login_and_sign(account):
-    """优化版浏览器自动登录和签到"""
-    print(f"[*] 正在处理账号: {account['username']}")
-    
-    balance_info = None  # 存储余额信息
-    login_api_info = {}  # 记录登录接口状态与返回消息（仅用于诊断）
-    
-    try:
-        with sync_playwright() as p:
-            # 使用无头浏览器，提高速度
-            browser = p.chromium.launch(
-                headless=True,  # 无头模式，不显示窗口
-                # 自动选择 Chromium (兼容 GitHub Actions)
-                args=[
-                    '--no-sandbox',
-                    '--disable-dev-shm-usage',
-                    '--disable-blink-features=AutomationControlled',  # 避免被检测为自动化
-                    '--disable-extensions',
-                    '--no-first-run',
-                    '--disable-default-apps',
-                    '--disable-features=TranslateUI',
-                    '--disable-ipc-flooding-protection'
-                ]
-            )
-            
-            # 创建页面并设置更快的超时
-            page = browser.new_page()
-            page.set_default_timeout(10000)  # 10秒超时
+        stats = status.get('stats') or {}
+        note = ''
+        if stats.get('checked_in_today'):
+            note = '今日已签到'
+            print('    [=] %s（累计 %s 次）' % (note, stats.get('total_checkins', '-')))
+        elif dry_run:
+            note = '今日未签到（dry-run 未执行）'
+            print('    [=] %s' % note)
+        else:
+            data, message = client.do_checkin()
+            awarded = data.get('quota_awarded', 0)
+            note = '%s +$%.2f' % (message or '签到成功', client.to_usd(awarded))
+            print('    [+] %s' % note)
 
-            def _on_response(response):
-                try:
-                    if '/api/user/login' in response.url:
-                        info = {'status': response.status, 'success': None, 'message': ''}
-                        try:
-                            data = response.json()
-                            if isinstance(data, dict):
-                                info['success'] = data.get('success')
-                                info['message'] = str(data.get('message') or '').strip()[:150]
-                        except Exception:
-                            pass
-                        login_api_info.clear()
-                        login_api_info.update(info)
-                except Exception:
-                    pass
+        self_info = client.get_self()
+        balance_parts = []
+        if self_info:
+            quota = self_info.get('quota', 0)
+            used = self_info.get('used_quota', 0)
+            balance_parts.append('💰 当前余额: $%.2f' % client.to_usd(quota))
+            balance_parts.append('📊 历史消耗: $%.2f' % client.to_usd(used))
+            if self_info.get('request_count') is not None:
+                balance_parts.append('🔢 请求次数: %s' % self_info['request_count'])
+            if self_info.get('display_name'):
+                balance_parts.append('👤 用户: %s' % self_info['display_name'])
+        if stats.get('total_checkins') is not None:
+            balance_parts.append('📅 累计签到: %s 次' % stats['total_checkins'])
+        balance_info = ' | '.join(balance_parts) if balance_parts else None
 
-            page.on('response', _on_response)
-            
-            # 设置更真实的用户代理
-            page.set_extra_http_headers({
-                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                'Accept-Encoding': 'gzip, deflate, br',
-                'DNT': '1',
-                'Connection': 'keep-alive',
-                'Upgrade-Insecure-Requests': '1'
-            })
-            
-            print(f"[*] 访问登录页面...")
-            page.goto(login_url, wait_until='domcontentloaded')  # 只等待DOM加载，不等待所有资源
+        return {'success': True, 'message': note, 'balance_info': balance_info}
 
-            # 增强弹窗处理
-            try:
-                # 方法1: 按 ESC 键关闭弹窗
-                page.keyboard.press('Escape')
-                time.sleep(0.5)
+    except AnyRouterError as exc:
+        print('    [!] 失败: %s' % exc)
+        return {'success': False, 'message': str(exc), 'balance_info': None}
+    except requests.RequestException as exc:
+        print('    [!] 网络错误: %s' % exc)
+        return {'success': False, 'message': '网络错误: %s' % exc, 'balance_info': None}
+    except Exception as exc:  # noqa: BLE001 - 单账号失败不应中断整批
+        print('    [!] 异常: %s' % exc)
+        return {'success': False, 'message': '%s: %s' % (type(exc).__name__, exc), 'balance_info': None}
 
-                # 方法2: 点击关闭按钮
-                close_button = page.locator('button:has-text("关闭公告"), button:has-text("关闭"), .semi-modal-close').first
-                if close_button.is_visible(timeout=1000):
-                    close_button.click()
-                    print(f"[*] 关闭了弹窗")
-                    time.sleep(0.5)
 
-                # 方法3: 使用 JavaScript 强制移除模态弹窗（保留 toast 提示容器）
-                page.evaluate("""() => {
-                    const modals = document.querySelectorAll('.semi-modal-mask, .semi-modal-wrap, .semi-modal, .semi-dialog');
-                    modals.forEach(el => el.remove());
-                }""")
-            except:
-                pass
+# -------------------------------------------------------------------- 主流程 --
 
-            # 检查是否需要点击邮箱登录选项
-            try:
-                email_login_button = page.locator('button:has-text("使用 邮箱或用户名 登录")')
-                if email_login_button.is_visible(timeout=2000):
-                    email_login_button.click()
-                    print(f"[*] 点击了邮箱登录选项")
-                    time.sleep(1)  # 短暂等待表单出现
-            except:
-                pass
+def main(send_notification=True, dry_run=False):
+    print('=' * 70)
+    print('AnyRouter 自动签到 (API 版)  %s' % datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    print('=' * 70)
 
-            # 快速填写登录信息
-            print(f"[*] 填写登录信息...")
+    accounts = load_accounts()
+    if not accounts:
+        print('没有可处理的账号，退出。')
+        return []
 
-            # 填写用户名
-            username_input = page.locator('#username, input[placeholder*="用户名"], input[placeholder*="邮箱"]').first
-            username_input.fill(account['username'])
+    results = []
+    start = time.time()
 
-            # 填写密码
-            password_input = page.locator('#password, input[type="password"]').first
-            password_input.fill(account['password'])
-
-            print(f"[*] 提交登录...")
-
-            # 登录前再次确保没有模态弹窗遮挡（不移除 toast 容器）
-            try:
-                page.keyboard.press('Escape')
-                page.evaluate("""() => {
-                    const modals = document.querySelectorAll('.semi-modal-mask, .semi-modal-wrap, .semi-modal');
-                    modals.forEach(el => el.remove());
-                }""")
-            except:
-                pass
-
-            # 点击登录按钮（使用强制点击）
-            login_button = page.locator('button:has-text("继续"), button[type="submit"], button:has-text("登录")').first
-            login_button.click(force=True)  # 强制点击，忽略遮挡
-            
-            # 等待登录结果 - 检查URL变化或成功提示
-            try:
-                # 方法1: 等待URL跳转到控制台
-                page.wait_for_url('**/console**', timeout=8000)
-                print(f"[+] 账号 {account['username']} 登录成功！")
-                
-            except:
-                try:
-                    # 方法2: 等待成功提示出现
-                    page.wait_for_selector('text=登录成功', timeout=3000)
-                    print(f"[+] 账号 {account['username']} 登录成功！")
-                except:
-                    # 方法3: 检查登录接口或页面错误提示
-                    if login_api_info.get('success') is False:
-                        diag = _extract_page_diagnostics(page, login_api_info)
-                        print(f"[!] 账号 {account['username']} 登录失败: {diag}")
-                        browser.close()
-                        return {'success': False, 'balance_info': None, 'error': diag or '登录接口返回失败'}
-            
-            # 额外等待，确保页面完全加载
-            time.sleep(2)
-            
-            # 检查当前URL，确认是否在控制台页面
-            current_url = page.url
-            if 'console' in current_url or 'dashboard' in current_url:
-                print(f"[+] 确认已进入控制台页面")
-                
-                # 等待页面完全加载
-                time.sleep(2)
-                
-                
-                # 尝试自动签到（如果页面有签到功能）
-                try:
-                    # 查找签到按钮或链接
-                    sign_in_selectors = [
-                        'button:has-text("签到")',
-                        'button:has-text("打卡")', 
-                        'a:has-text("签到")',
-                        '[data-testid="sign-in"]',
-                        '.sign-in-button'
-                    ]
-                    
-                    signed_in = False
-                    for selector in sign_in_selectors:
-                        try:
-                            sign_button = page.locator(selector).first
-                            if sign_button.is_visible(timeout=1000):
-                                sign_button.click()
-                                print(f"[+] 执行了签到操作")
-                                signed_in = True
-                                break
-                        except:
-                            continue
-                    
-                    if not signed_in:
-                        print(f"[*] 未找到明显的签到按钮，可能已自动签到或无需手动签到")
-                    
-                    # 签到后获取余额信息
-                    time.sleep(1)
-                    balance_info = get_balance_info(page)
-                    if balance_info:
-                        print(f"💰 余额信息: {balance_info}")
-                        
-                except Exception as e:
-                    print(f"[*] 签到检测过程中出现异常: {e}")
-
-                browser.close()
-                print(f"[✓] 账号 {account['username']} 处理完成")
-                return {'success': True, 'balance_info': balance_info, 'error': ''}
-            else:
-                diag = _extract_page_diagnostics(page, login_api_info)
-                error_msg = f"未能确认登录状态 (URL: {current_url})" + (f" | {diag}" if diag else "")
-                print(f"[!] {error_msg}")
-                browser.close()
-                return {'success': False, 'balance_info': None, 'error': error_msg}
-            
-    except Exception as e:
-        diag = ''
-        try:
-            if 'page' in locals():
-                diag = _extract_page_diagnostics(page, login_api_info)
-                cur_url = page.url
-                if cur_url:
-                    diag = f"URL={cur_url}" + (f"; {diag}" if diag else "")
-        except Exception:
-            pass
-        err_short = str(e).splitlines()[0]
-        full_err = f"{err_short} | {diag}" if diag else err_short
-        print(f"[!] 账号 {account['username']} 处理失败: {full_err}")
-        try:
-            if 'browser' in locals():
-                browser.close()
-        except:
-            pass
-        return {'success': False, 'balance_info': None, 'error': full_err}
-
-def main(send_notification=True):
-    """主程序
-    
-    Args:
-        send_notification: 是否发送Telegram通知
-    """
-    print("=" * 70)
-    print("Optimized Auto Login Script (with balance display)")
-    print("=" * 70)
-    
-    success_count = 0
-    total_count = len(accounts)
-    account_results = []  # 存储每个账号的结果
-    
-    start_time = time.time()
-    
-    for i, account in enumerate(accounts):
-        print(f"\n📋 处理账号 {i+1}/{total_count}: {account['username']}")
-        
-        account_start_time = time.time()
-        result = optimized_login_and_sign(account)
-        account_end_time = time.time()
-        
-        # 处理新的返回格式
-        success = result['success'] if isinstance(result, dict) else result
-        balance_info = result.get('balance_info') if isinstance(result, dict) else None
-        error_msg = result.get('error', '') if isinstance(result, dict) else ''
-        
-        account_result = {
+    for index, account in enumerate(accounts):
+        print('\n📋 处理账号 %d/%d: %s' % (index + 1, len(accounts), account['username']))
+        t0 = time.time()
+        outcome = run_account(account, dry_run=dry_run)
+        duration = time.time() - t0
+        results.append({
             'username': account['username'],
-            'success': success,
-            'duration': account_end_time - account_start_time,
-            'balance_info': balance_info,
-            'error': error_msg
-        }
-        account_results.append(account_result)
-        
-        if success:
-            success_count += 1
-            print(f"✅ 成功 (耗时: {account_end_time - account_start_time:.1f}秒)")
-        else:
-            print(f"❌ 失败 (耗时: {account_end_time - account_start_time:.1f}秒)")
-        
-        # 账号间随机延迟，避免被检测
-        if i < total_count - 1:
+            'success': outcome['success'],
+            'duration': duration,
+            'balance_info': outcome['balance_info'],
+            'message': outcome['message'],
+            'error': '' if outcome['success'] else outcome['message'],
+        })
+        print('    %s (耗时 %.1fs)' % ('✅ 成功' if outcome['success'] else '❌ 失败', duration))
+
+        if index < len(accounts) - 1:
             delay = random.randint(1, 3)
-            print(f"⏰ 等待 {delay} 秒后处理下一个账号...")
+            print('⏰ 等待 %d 秒后处理下一个账号...' % delay)
             time.sleep(delay)
-    
-    end_time = time.time()
-    total_time = end_time - start_time
-    
-    print("\n" + "=" * 70)
-    print("📊 处理结果统计")
-    print("=" * 70)
-    print(f"✅ 成功: {success_count}/{total_count} ({success_count/total_count*100:.1f}%)")
-    print(f"❌ 失败: {total_count - success_count}/{total_count}")
-    print(f"⏱️  总耗时: {total_time:.1f} 秒")
-    print(f"📈 平均每账号: {total_time/total_count:.1f} 秒")
-    
-    # 显示账号详细信息
-    print(f"\n💰 账号余额概览:")
-    print("-" * 70)
-    for result in account_results:
-        username_short = result['username'].split('@')[0]  # 只显示用户名部分
-        status = "✅ 登录成功" if result['success'] else "❌ 登录失败"
-        duration = f"⏱️ {result['duration']:.1f}s"
-        
-        if result['success'] and result['balance_info']:
-            # 显示详细余额信息
-            print(f"📧 {username_short:20} | {status} | {duration}")
-            print(f"   {result['balance_info']}")
-        else:
-            # 只显示基本信息
-            print(f"📧 {username_short:20} | {status} | {duration}")
-            if not result['success']:
-                if result.get('error'):
-                    print(f"   ❌ 失败原因: {result['error']}")
-                else:
-                    print(f"   ❌ 无法获取余额信息")
-    
-    print("=" * 70)
-    
-    # 发送Telegram通知
+
+    total_time = time.time() - start
+    success_count = sum(1 for r in results if r['success'])
+
+    print('\n' + '=' * 70)
+    print('📊 处理结果统计')
+    print('=' * 70)
+    print('✅ 成功: %d/%d' % (success_count, len(results)))
+    print('❌ 失败: %d/%d' % (len(results) - success_count, len(results)))
+    print('⏱️  总耗时: %.1f 秒' % total_time)
+
+    print('\n💰 账号概览:')
+    print('-' * 70)
+    for result in results:
+        short = result['username'].split('@')[0]
+        status = '✅ 签到成功' if result['success'] else '❌ 签到失败'
+        print('📧 %-20s | %s | ⏱️ %.1fs' % (short, status, result['duration']))
+        if result.get('balance_info'):
+            print('   %s' % result['balance_info'])
+        if result.get('message'):
+            print('   📝 %s' % result['message'])
+    print('=' * 70)
+
     if send_notification:
         try:
             from telegram_notify import TelegramNotifier
             notifier = TelegramNotifier()
             if notifier.is_configured():
-                # 准备通知数据
-                notification_results = []
-                for result in account_results:
-                    err_text = result.get('error', '')
-                    notification_results.append({
+                payload = []
+                for result in results:
+                    payload.append({
                         'account': result['username'],
                         'success': result['success'],
-                        'status': '登录成功' if result['success'] else '登录失败',
-                        'balance_info': result.get('balance_info', ''),
-                        'message': html.escape(err_text[:160]) if err_text else ''
+                        'status': '签到成功' if result['success'] else '签到失败',
+                        'balance_info': result.get('balance_info') or '',
+                        'message': html.escape((result.get('message') or '')[:160]),
                     })
-                notifier.send_anyrouter_result(notification_results)
-        except Exception as e:
-            print(f"发送Telegram通知失败: {e}")
-    
-    return account_results  # 返回结果供其他脚本使用
+                notifier.send_anyrouter_result(payload)
+        except Exception as exc:  # noqa: BLE001 - 通知失败不影响结果
+            print('发送 Telegram 通知失败: %s' % exc)
+
+    return results
+
 
 if __name__ == '__main__':
-    main()
+    main(dry_run='--dry-run' in sys.argv)
